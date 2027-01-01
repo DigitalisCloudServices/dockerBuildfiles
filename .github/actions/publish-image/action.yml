@@ -1,22 +1,23 @@
-name: Build, scan, test, sign and publish an image
+name: Build, scan and test an image for one platform
 description: >-
-  Builds one images.json entry, scans and tests it, and only then pushes, signs and tags it.
-  Without push it stops after the tests. Log in to the registry before calling it with push.
+  Builds one images.json entry for the platform of this runner, scans and tests it, and only then
+  pushes it, without a tag. Without push it stops after the tests. Log in to the registry before
+  calling it with push. The publish job in publish.yml joins the platforms, signs and tags.
 
 inputs:
   image:
-    description: The images.json entry, as JSON (toJSON(matrix))
+    description: An entry of the `builds` matrix, as JSON (toJSON(matrix))
     required: true
   push:
-    description: 'true: push, sign and tag'
+    description: 'true: push, without a tag'
     default: 'false'
   release:
-    description: 'true: a build of main (release tags); otherwise only a dev tag'
+    description: 'true: a build of main'
     default: 'false'
 outputs:
-  evidence:
-    description: Directory with the scan report, SBOM and provenance; empty when nothing was built for release
-    value: ${{ steps.evidence.outputs.directory }}
+  built:
+    description: Folder that says what was pushed, for `images.py assemble`; empty when nothing was pushed
+    value: ${{ steps.record.outputs.folder }}
 
 runs:
   using: composite
@@ -45,6 +46,7 @@ runs:
         file: ${{ fromJSON(inputs.image).dockerfile }}
         build-args: ${{ steps.prepare.outputs.build-args }}
         build-contexts: ${{ steps.prepare.outputs.build-contexts }}
+        platforms: ${{ fromJSON(inputs.image).platform }}
         load: true
         sbom: false
         provenance: false
@@ -96,6 +98,7 @@ runs:
         file: ${{ fromJSON(inputs.image).dockerfile }}
         build-args: ${{ steps.prepare.outputs.build-args }}
         build-contexts: ${{ steps.prepare.outputs.build-contexts }}
+        platforms: ${{ fromJSON(inputs.image).platform }}
         outputs: type=image,name=${{ fromJSON(inputs.image).repository }},push-by-digest=true,name-canonical=true,push=true
         sbom: true
         provenance: mode=max
@@ -128,57 +131,14 @@ runs:
         vuln-type: os,library
         severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
 
-    - name: Collect scan report, SBOM and provenance
-      id: evidence
+    - name: Note what was pushed
+      id: record
       if: steps.push.outputs.digest != ''
-      shell: bash
-      env:
-        REF: ${{ fromJSON(inputs.image).repository }}@${{ steps.push.outputs.digest }}
-      run: |
-        set -euo pipefail
-        mkdir -p evidence
-        mv trivy.sarif evidence/
-        docker buildx imagetools inspect "$REF" --format '{{json .SBOM}}' \
-          | jq 'if has("SPDX") then .SPDX else (to_entries[0].value.SPDX) end' > evidence/sbom.spdx.json
-        docker buildx imagetools inspect "$REF" --format '{{json .Provenance}}' \
-          | jq 'if has("SLSA") then .SLSA else (to_entries[0].value.SLSA) end' > evidence/provenance.json
-        echo "directory=evidence" >> "$GITHUB_OUTPUT"
-
-    - name: Install cosign
-      if: steps.push.outputs.digest != ''
-      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-    - name: Sign and attest (keyless)
-      if: steps.push.outputs.digest != ''
-      shell: bash
-      env:
-        REF: ${{ fromJSON(inputs.image).repository }}@${{ steps.push.outputs.digest }}
-      # Rekor (public transparency log) returns intermittent 500s; retry with backoff.
-      run: |
-        signed=false
-        for attempt in 1 2 3 4 5; do
-          cosign sign --yes "$REF" && { signed=true; break; }
-          echo "::warning::cosign sign attempt ${attempt} failed; retrying"
-          sleep $((attempt * 20))
-        done
-        [[ "$signed" == true ]] || exit 1
-        cosign attest --yes --type spdxjson --predicate evidence/sbom.spdx.json "$REF" \
-          || echo "::warning::the SBOM attestation failed; the image still carries its SBOM"
-        ptype=slsaprovenance
-        jq -e 'has("buildDefinition")' evidence/provenance.json >/dev/null && ptype=slsaprovenance1
-        cosign attest --yes --type "$ptype" --predicate evidence/provenance.json "$REF" \
-          || echo "::warning::the provenance attestation failed; the image still carries its provenance"
-
-    - name: Write the tags
-      if: inputs.push == 'true'
       shell: bash
       env:
         IMAGE_JSON: ${{ inputs.image }}
-        RELEASE: ${{ inputs.release }}
+        VERSION: ${{ steps.version.outputs.version }}
         DIGEST: ${{ steps.push.outputs.digest }}
-        VERSION: ${{ steps.prepare.outputs.published-version || steps.version.outputs.version }}
       run: |
-        release=()
-        [[ "$RELEASE" == true ]] && release=(--release)
-        python3 "$GITHUB_ACTION_PATH/images.py" publish \
-          --version "$VERSION" --digest "$DIGEST" "${release[@]}"
+        python3 "$GITHUB_ACTION_PATH/images.py" record built --version "$VERSION" --digest "$DIGEST"
+        echo "folder=built" >> "$GITHUB_OUTPUT"
