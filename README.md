@@ -78,7 +78,9 @@ the deployment:
 - The moving tags are worked out from the immutable tags in the registry, so a slow or repeated run
   cannot move them backwards. A build never overwrites an immutable tag. A repeated run reuses the
   image its first attempt published.
-- Images are linux/amd64.
+- Every tag covers linux/amd64 and linux/arm64, and Docker picks the one that fits the machine. Each
+  is built, scanned and tested on a runner of its own architecture. If one of them fails, the image
+  is not published and its tags stay where they are.
 
 The rules are in [`images.py`](.github/actions/publish-image/images.py), and
 `tests/ci/test_images.py` checks them.
@@ -91,6 +93,9 @@ cosign verify \
   --certificate-identity https://github.com/DigitalisCloudServices/dockerBuildfiles/.github/workflows/publish.yml@refs/heads/main \
   <registry>/<name>@sha256:<digest>
 ```
+
+The signature is on the digest a tag points at, which covers every architecture. The SBOM and
+provenance attestations are on the digest of each architecture's own image.
 
 The identity names the repository and workflow that built the image, not the registry, so it stays
 the same if the images move to another registry account.
@@ -108,7 +113,7 @@ A second version line of an image is a second entry with the same name.
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `pr-checks.yml` | Pull request | Lint, secret scan, tests, build and scan of the affected images. No secrets, no push |
+| `pr-checks.yml` | Pull request | Lint, secret scan, tests, build and scan of the affected images on both architectures. No secrets, no push |
 | `publish.yml` | Push to `main` or `dev` | Builds, scans, tests, signs and tags the affected images |
 | `publish.yml` | Daily | The same, for images whose base image moved or that have a fixable critical or high vulnerability |
 | `security-scan.yml` | Weekly | Lint, secret and file system scan of the repository |

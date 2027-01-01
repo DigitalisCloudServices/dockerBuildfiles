@@ -5,6 +5,7 @@ Usage: python3 -m unittest discover -s tests/ci -p 'test_*.py'
 
 import base64
 import contextlib
+import hashlib
 import http.server
 import io
 import json
@@ -37,6 +38,8 @@ class FakeRegistry:
         self.on_list = lambda: None
         self.output = ""
         self.layers = {"tested": ["a"], "pushed": ["a"]}
+        self.architecture = "linux/amd64"
+        self.platforms: dict[str, list] = {}
 
     def list_tags(self, _repository):
         self.on_list()
@@ -46,22 +49,43 @@ class FakeRegistry:
         return reference.split("@")[1] if "@" in reference else self.tags[reference.rsplit(":", 1)[1]]
 
     def run(self, *command):
+        if command[:5] == ("docker", "buildx", "imagetools", "create", "--dry-run"):
+            return json.dumps({"mediaType": "index", "manifests": [m for ref in command[5:] for m in self.index(ref)]})
         if command[:4] == ("docker", "buildx", "imagetools", "create"):
             tag = command[5].rsplit(":", 1)[1]
             self.tags[tag] = self.digest(command[6])
             self.writes.append(tag)
             return ""
+        if command[:5] == ("docker", "buildx", "imagetools", "inspect", "--raw"):
+            return json.dumps({"manifests": self.index(command[5])})
         if command[:4] == ("docker", "buildx", "imagetools", "inspect"):
+            if command[-1] in ("{{json .SBOM}}", "{{json .Provenance}}"):
+                inner = "SPDX" if "SBOM" in command[-1] else "SLSA"
+                return json.dumps({p: {inner: {"of": p}} for p in images.platforms_of(command[4])})
             if command[-1] == "{{.Manifest.Digest}}":
                 return self.digest(command[4]) + "\n"
             labels = self.labels.get(self.digest(command[4]))
             return json.dumps({"config": {"Labels": labels}, "rootfs": {"diff_ids": self.layers["pushed"]}})
+        if command[:4] == ("docker", "image", "inspect", "--format"):
+            return self.architecture + "\n"
         if command[:3] == ("docker", "image", "inspect"):
             return json.dumps([{"RootFS": {"Layers": self.layers["tested"]}}])
         return self.output
 
+    def index(self, reference):
+        """The manifests behind a reference: its platforms (both unless set), each with an attestation."""
+        digest = self.digest(reference)
+        attestation = {"digest": "att", "platform": {"os": "unknown", "architecture": "unknown"}}
+        both = [{"digest": a + digest[7:], "platform": {"os": "linux", "architecture": a}} for a in ("amd64", "arm64")]
+        return self.platforms.get(digest, [*both, attestation])
+
+    def put(self, _repository, manifest):
+        digest = "sha256:" + hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
+        self.platforms[digest] = manifest["manifests"]
+        return digest
+
     def installed(self):
-        return mock.patch.multiple(images, _run=self.run, list_tags=self.list_tags)
+        return mock.patch.multiple(images, _run=self.run, list_tags=self.list_tags, put_manifest=self.put)
 
 
 class Versions(unittest.TestCase):
@@ -276,6 +300,17 @@ class Registry(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(json.dumps(body).encode())
 
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers.get("Authorization"), self.headers["Content-Type"], body))
+                me = f"http://localhost:{self.server.server_port}"
+                if "/basic/" in self.path and not self.headers.get("Authorization"):
+                    self.reply(401, {}, WWW_Authenticate='Basic realm="r"')
+                elif "/basic/" not in self.path and self.headers.get("Authorization") != "Bearer T" or "/forbidden/" in self.path:
+                    self.reply(401, {}, WWW_Authenticate=f'Bearer realm="{me}/token",scope="repository:x:pull,push"')
+                else:
+                    self.reply(201, {})
+
             def do_GET(self):
                 seen.append((self.path, self.headers.get("Authorization")))
                 me = f"http://localhost:{self.server.server_port}"
@@ -326,6 +361,21 @@ class Registry(unittest.TestCase):
                 images.list_tags(f"{self.host}/{path}/x")
             caught.exception.close()
 
+    def test_writes_a_manifest_under_its_own_digest(self):
+        login = base64.b64encode(b"user:pass").decode()
+        (self.home / "config.json").write_text(json.dumps({"auths": {self.host: {"auth": login}}}))
+        for path, authorization in (("bearer", "Bearer T"), ("basic", "Basic " + login)):
+            with self.subTest(path):
+                digest = images.put_manifest(f"{self.host}/{path}/x", {"mediaType": "index", "manifests": []})
+                address, sent, media_type, body = self.seen[-1]
+                self.assertEqual(address, f"/v2/{path}/x/manifests/{digest}")
+                self.assertEqual((sent, media_type), (authorization, "index"))
+                self.assertEqual("sha256:" + hashlib.sha256(body).hexdigest(), digest)
+        self.assertIn("Basic " + login, [s[1] for s in self.seen if s[0].startswith("/token")])
+        with self.assertRaises(images.urllib.error.HTTPError) as caught:
+            images.put_manifest(f"{self.host}/forbidden/x", {"mediaType": "index"})
+        caught.exception.close()
+
     def test_registry_addresses(self):
         self.assertEqual(images._registry("docker.io/a/b"), ("https://registry-1.docker.io", "a/b", "https://index.docker.io/v1/"))
         self.assertEqual(images._registry("r.example/a/b"), ("https://r.example", "a/b", "r.example"))
@@ -365,6 +415,7 @@ class Commands(unittest.TestCase):
         self.git("init", "-q")
         self.commit()
         self.registry = FakeRegistry(**{"12.3.4": D3, "11.8": D3, "1": D3})
+        self.platform = "linux/amd64"
 
     def git(self, *args):
         identity = ("-c", "user.name=t", "-c", "user.email=t@example.test")
@@ -383,7 +434,10 @@ class Commands(unittest.TestCase):
         """(exit code, GITHUB_OUTPUT values, stderr)"""
         self.out.write_text("")
         loaded = images.load_manifest(Path("images.json").read_text())
-        os.environ["IMAGE_JSON"] = json.dumps(loaded[entry or 0])
+        chosen = loaded[entry or 0]
+        base = images.base_image(Path(chosen["dockerfile"]).read_text(), chosen.get("build-args", {}))
+        chosen |= {"base": base, "base-digest": D3, "platform": self.platform}
+        os.environ["IMAGE_JSON"] = json.dumps(chosen)
         errors = io.StringIO()
         with self.registry.installed() as _, contextlib.redirect_stderr(errors):
             code = images.main(list(args))
@@ -394,10 +448,14 @@ class Commands(unittest.TestCase):
     def chosen(self, *args):
         real = subprocess.run
         with mock.patch.object(FakeRegistry, "run", lambda _, *c: real(c, check=True, text=True, stdout=subprocess.PIPE).stdout):
-            code, values, _ = self.call("matrix", *args)
+            with mock.patch.object(images, "digest_of", return_value=D3):
+                code, values, _ = self.call("matrix", *args)
         self.assertEqual(code, 0)
         names = [(e["name"], e["version"]) for e in json.loads(values["matrix"])["include"]]
         self.assertEqual(values["any"], str(bool(names)).lower())
+        self.builds = json.loads(values["builds"])["include"]
+        self.assertEqual([(b["name"], b["version"], b["platform"]) for b in self.builds],
+                         [(*name, platform) for name in names for platform in images.PLATFORMS])
         return names
 
     ALL = [("db", "12.3"), ("db", "11.8"), ("own", "1.0.0")]
@@ -416,6 +474,12 @@ class Commands(unittest.TestCase):
         self.commit()
         self.assertEqual(self.chosen("--since", entry_changed), self.ALL[2:])
         self.assertEqual(self.chosen("--since", entry_changed, "--rebuild-all-on", "images/own/"), self.ALL)
+
+    def test_each_platform_is_built_on_its_own_runner_from_one_base(self):
+        self.chosen("--only", "own")
+        self.assertEqual({b["platform"]: b["runner"] for b in self.builds},
+                         {"linux/amd64": "ubuntu-24.04", "linux/arm64": "ubuntu-24.04-arm"})
+        self.assertEqual({(b["base"], b["base-digest"]) for b in self.builds}, {("base/own:1@sha256:0", D3)})
 
     def test_matrix_when_images_json_is_new(self):
         self.git("rm", "-q", "--cached", "images.json")
@@ -445,6 +509,10 @@ class Commands(unittest.TestCase):
         self.assertEqual(run.call_args[0][0][-1], "docker.io/x/db:12.3.4-20270101.2")
         self.assertIn("db 12.3: a fix is available", self.stale(trivy=10)[1])
         self.assertIn("db 12.3: the scan failed", self.stale(trivy=1)[1])
+        scanned = [call[0][0][call[0][0].index("--platform") + 1] for call in run.call_args_list]
+        self.assertEqual(scanned.count("linux/arm64"), scanned.count("linux/amd64"))
+        self.registry.platforms[D2] = [{"digest": "a", "platform": {"os": "linux", "architecture": "amd64"}}]
+        self.assertIn("db 12.3: not published for linux/arm64", self.stale()[1])
 
     def test_prepare_pins_the_base(self):
         code, values, _ = self.call("prepare")
@@ -474,6 +542,51 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.call("version", "candidate", entry=2)[1]["version"], "1.0.0")
         self.registry.output = "db 12.4.0"
         self.assertEqual(self.call("version", "candidate")[0], 1)
+        self.registry.output, self.platform = "db 12.3.4", "linux/arm64"
+        code, _, errors = self.call("version", "candidate")
+        self.assertEqual((code, "the image is linux/amd64, not linux/arm64" in errors), (1, True))
+
+    def record(self, platform, digest, version="12.3.4"):
+        self.platform = platform
+        self.assertEqual(self.call("record", "built", "--version", version, "--digest", digest)[0], 0)
+        arch = platform.split("/")[1]
+        self.registry.platforms[digest] = [{"digest": arch, "platform": {"os": "linux", "architecture": arch}}]
+
+    def test_assemble_joins_the_platforms_without_a_tag(self):
+        self.record("linux/arm64", D2)
+        self.record("linux/amd64", D1)
+        code, values, _ = self.call("assemble", "built", "--release")
+        self.assertEqual((code, values["version"], self.registry.writes), (0, "12.3.4", []))
+        with self.registry.installed():
+            self.assertEqual(images.platforms_of(f"x@{values['digest']}"), {"linux/amd64": "amd64", "linux/arm64": "arm64"})
+        evidence = self.call("evidence", f"x@{values['digest']}", "evidence")[1]
+        self.assertEqual(evidence["platforms"], "linux-amd64 amd64\nlinux-arm64 arm64")
+        self.assertEqual(json.loads(Path("evidence/sbom-linux-arm64.json").read_text()), {"of": "linux/arm64"})
+        self.assertEqual(json.loads(Path("evidence/provenance-linux-amd64.json").read_text()), {"of": "linux/amd64"})
+
+    def test_assemble_refuses_an_image_with_a_platform_missing(self):
+        code, _, errors = self.call("assemble", "built", "--release")
+        self.assertEqual((code, "linux/amd64, linux/arm64 did not pass" in errors), (1, True))
+        self.record("linux/amd64", D1)
+        code, _, errors = self.call("assemble", "built", "--release")
+        self.assertEqual((code, "db 12.3: linux/arm64 did not pass" in errors, self.registry.writes), (1, True, []))
+
+    def test_assemble_refuses_platforms_that_differ(self):
+        self.record("linux/amd64", D1)
+        self.record("linux/arm64", D2, version="12.3.5")
+        code, _, errors = self.call("assemble", "built", "--release")
+        self.assertEqual((code, "different versions: 12.3.4, 12.3.5" in errors), (1, True))
+        self.record("linux/arm64", D2)
+        self.registry.platforms[D2] = []
+        code, _, errors = self.call("assemble", "built", "--release")
+        self.assertEqual((code, "the joined image has linux/amd64" in errors), (1, True))
+
+    def test_assemble_after_an_attempt_that_published(self):
+        self.registry.tags["12.3.4-20270101.57"] = D1
+        self.registry.labels[D1] = {"org.opencontainers.image.revision": ENV["GITHUB_SHA"]}
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+            code, values, _ = self.call("assemble", "built", "--release")
+        self.assertEqual((code, values["version"], values["digest"]), (0, "12.3.4", ""))
 
     def test_same_layers(self):
         self.assertEqual(self.call("same-layers", "candidate", f"x@{D1}")[0], 0)

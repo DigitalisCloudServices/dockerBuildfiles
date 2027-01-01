@@ -113,7 +113,7 @@ jobs:
       contents: read
     outputs:
       any: ${{ steps.choose.outputs.any }}
-      matrix: ${{ steps.choose.outputs.matrix }}
+      builds: ${{ steps.choose.outputs.builds }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -131,16 +131,16 @@ jobs:
           --since "$BASE_SHA" --rebuild-all-on .github/actions/
 
   build:
-    name: Build and scan ${{ matrix.name }} ${{ matrix.version }}
+    name: Build and scan ${{ matrix.name }} ${{ matrix.version }} (${{ matrix.platform }})
     needs: plan
     if: needs.plan.outputs.any == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.builds) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -22,8 +22,12 @@ actions=(.github/actions/*/action.yml)
 code() { grep -HnvE '^[[:space:]]*#' "$@"; }
 
 # A version label, not ubuntu-latest: an organisation runner has carried that label.
+# A matrix job takes its runner from PLATFORMS in images.py, one GitHub-hosted runner per architecture.
 none "every job runs on a GitHub-hosted ubuntu-24.04 runner" \
-    "$(code "${workflows[@]}" | grep -E 'runs-on:' | grep -vE 'runs-on: ubuntu-24\.04$')"
+    "$(code "${workflows[@]}" | grep -E 'runs-on:' | grep -vE 'runs-on: (ubuntu-24\.04|\$\{\{ matrix\.runner \}\})$'
+       python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import images
+print("\n".join(r for r in images.PLATFORMS.values() if r not in ("ubuntu-24.04", "ubuntu-24.04-arm")))' \
+           .github/actions/publish-image 2>&1)"
 none "no trigger runs untrusted code with this repository's rights" \
     "$(code "${workflows[@]}" | grep -E '\b(pull_request_target|workflow_run|issue_comment)\b')"
 none "no checkout leaves its token behind" \

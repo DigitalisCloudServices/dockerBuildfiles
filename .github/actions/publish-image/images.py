@@ -9,7 +9,11 @@ Tags (see "Versions and tags" in the README):
 Moving tags are worked out from the immutable tags in the registry, not from "what this run
 built", so a slow run, a re-run or an older version line cannot move one backwards.
 
-Standard library only. Registry writes go through `docker buildx imagetools`.
+Each platform is built, scanned and tested on a runner of its own architecture and pushed without a
+tag. `assemble` joins them into one image only if every platform passed.
+
+Standard library only. Registry writes go through `docker buildx imagetools`, except the joined
+image: that command cannot write one without a tag, and an unsigned image must not have a tag.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -30,6 +35,8 @@ from pathlib import Path
 MANIFEST = "images.json"
 FIELDS = {"name", "version", "version-command", "context", "dockerfile", "build-args", "build-contexts", "tests"}
 REQUIRED = {"name", "version", "context", "dockerfile"}
+# Every image is published for all of these. The runner is a GitHub-hosted machine of that architecture.
+PLATFORMS = {"linux/amd64": "ubuntu-24.04", "linux/arm64": "ubuntu-24.04-arm"}
 
 _VERSION = re.compile(r"(\d+(?:\.\d+){0,3})(p\d+|[a-z])?(?:-(alpha|beta|rc)\.?(\d+))?")
 _VERSION_IN_TEXT = re.compile(r"(?<![\d.])[vV]?(\d+(?:\.\d+){1,3}(?:p\d+|[a-z](?![a-z0-9]))?(?:-(?:alpha|beta|rc)\.?\d+)?)")
@@ -218,6 +225,25 @@ def _stored_login(key: str) -> str:
     return auths.get(key, {}).get("auth", "")
 
 
+def put_manifest(repository: str, manifest: dict) -> str:
+    """Write a manifest without a tag and return its digest."""
+    body = json.dumps(manifest).encode()
+    digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    api, path, key = _registry(repository)
+    login, authorization = _stored_login(key), ""
+    while True:
+        headers = {"Content-Type": manifest["mediaType"]} | ({"Authorization": authorization} if authorization else {})
+        request = urllib.request.Request(f"{api}/v2/{path}/manifests/{digest}", body, headers, method="PUT")
+        try:
+            with urllib.request.urlopen(request, timeout=60):
+                return digest
+        except urllib.error.HTTPError as error:
+            if error.code != 401 or authorization:
+                raise
+            challenge = error.headers["WWW-Authenticate"]
+            authorization = f"Basic {login}" if challenge.lower().startswith("basic") else _bearer(challenge, login)
+
+
 def _get(url: str, authorization: str) -> tuple[dict, str]:
     request = urllib.request.Request(url, headers={"Authorization": authorization} if authorization else {})
     with urllib.request.urlopen(request, timeout=60) as response:
@@ -255,8 +281,15 @@ def digest_of(reference: str) -> str:
     return _run("docker", "buildx", "imagetools", "inspect", reference, "--format", "{{.Manifest.Digest}}").strip()
 
 
+def platforms_of(reference: str) -> dict[str, str]:
+    """{platform: manifest digest} of a multi-platform image; attestations are left out."""
+    manifests = json.loads(_run("docker", "buildx", "imagetools", "inspect", "--raw", reference)).get("manifests", [])
+    named = {"/".join(filter(None, (m["platform"]["os"], m["platform"]["architecture"]))): m["digest"] for m in manifests}
+    return {platform: digest for platform, digest in named.items() if platform != "unknown/unknown"}
+
+
 def config_of(reference: str) -> dict:
-    """The image configuration (labels, layer list) of a single-platform image."""
+    """The image configuration (labels, layer list) of one platform of an image."""
     image = json.loads(_run("docker", "buildx", "imagetools", "inspect", reference, "--format", "{{json .Image}}"))
     return image if "config" in image else next(iter(image.values()))
 
@@ -298,11 +331,26 @@ def rebuild_reason(entry: dict, base: str) -> str:
     reference = f"{repository}:{newest}"
     if labels_of(reference).get("org.opencontainers.image.base.digest") != digest_of(base):
         return f"{base} has moved"
-    scan = ["trivy", "image", "--quiet", "--exit-code", "10", "--ignore-unfixed", "--scanners", "vuln"]
-    scan += ["--severity", "CRITICAL,HIGH", "--ignorefile", ".trivyignore", reference]
-    if code := subprocess.run(scan, stdout=sys.stderr).returncode:
-        # Rebuilding is the safe answer to a scan that failed: the build scans again.
-        return "a fix is available for a critical or high vulnerability" if code == 10 else "the scan failed"
+    if missing := PLATFORMS.keys() - platforms_of(reference).keys():
+        return f"not published for {', '.join(sorted(missing))}"
+    for platform in PLATFORMS:
+        scan = ["trivy", "image", "--quiet", "--exit-code", "10", "--ignore-unfixed", "--scanners", "vuln"]
+        scan += ["--severity", "CRITICAL,HIGH", "--ignorefile", ".trivyignore", "--platform", platform, reference]
+        if code := subprocess.run(scan, stdout=sys.stderr).returncode:
+            # Rebuilding is the safe answer to a scan that failed: the build scans again.
+            found = "a fix is available for a critical or high vulnerability" if code == 10 else "the scan failed"
+            return f"{found} ({platform})"
+    return ""
+
+
+def earlier_attempt(entry: dict) -> str:
+    """The version an earlier attempt of this run already published from this commit, or ''."""
+    if int(os.environ["GITHUB_RUN_ATTEMPT"]) == 1:
+        return ""
+    repository = entry["repository"]
+    tag = published_by_run(list_tags(repository), entry["version"], int(os.environ["GITHUB_RUN_NUMBER"]))
+    if tag and labels_of(f"{repository}:{tag}").get("org.opencontainers.image.revision") == os.environ["GITHUB_SHA"]:
+        return parse_immutable(tag)[0]
     return ""
 
 
@@ -321,7 +369,7 @@ def _manifest_at(commit: str) -> list[dict]:
 
 
 def cmd_matrix(args: argparse.Namespace) -> None:
-    """Which images to build, as a GitHub Actions matrix."""
+    """Which images to build, as two GitHub Actions matrices: per image, and per image and platform."""
     entries = load_manifest(Path(MANIFEST).read_text())
     if args.only:
         if unknown := set(args.only.split()) - {e["name"] for e in entries}:
@@ -340,39 +388,39 @@ def cmd_matrix(args: argparse.Namespace) -> None:
         old = _manifest_at(args.since)
         if not any(f.startswith(tuple(args.rebuild_all_on)) for f in changed):
             entries = [e for e in entries if is_affected(e, old, changed, Path(e["dockerfile"]).read_text())]
-    _output(any=str(bool(entries)).lower(), matrix=json.dumps({"include": entries}))
+    # Resolved once, so that every platform of an image is built on the same release of its base.
+    for e in entries:
+        e["base"] = base_image(Path(e["dockerfile"]).read_text(), e.get("build-args", {}))
+        e["base-digest"] = digest_of(e["base"])
+    builds = [{**e, "platform": p, "runner": runner} for e in entries for p, runner in PLATFORMS.items()]
+    _output(any=str(bool(entries)).lower(), matrix=json.dumps({"include": entries}), builds=json.dumps({"include": builds}))
 
 
 def cmd_prepare(args: argparse.Namespace) -> None:
     """Pin the base image; find out whether an earlier attempt of this run already published."""
     entry = json.loads(os.environ["IMAGE_JSON"])
     build_args = entry.get("build-args", {})
-    base = base_image(Path(entry["dockerfile"]).read_text(), build_args)
+    base, digest = entry["base"], entry["base-digest"]
     name = base.split("@")[0]
-    digest = digest_of(base)
     contexts = dict(entry.get("build-contexts", {}))
     if "@" not in base:
         contexts[base] = f"docker-image://{name}@{digest}"
-    earlier = ""
-    if args.release and int(os.environ["GITHUB_RUN_ATTEMPT"]) > 1:
-        repository = entry["repository"]
-        tag = published_by_run(list_tags(repository), entry["version"], int(os.environ["GITHUB_RUN_NUMBER"]))
-        revision = "org.opencontainers.image.revision"
-        if tag and labels_of(f"{repository}:{tag}").get(revision) == os.environ["GITHUB_SHA"]:
-            earlier = parse_immutable(tag)[0]
     _output(
         base_name=name,
         base_digest=digest,
         build_args="\n".join(f"{k}={v}" for k, v in build_args.items()),
         build_contexts="\n".join(f"{k}={v}" for k, v in contexts.items()),
         created=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        published_version=earlier,
+        published_version=earlier_attempt(entry) if args.release else "",
     )
 
 
 def cmd_version(args: argparse.Namespace) -> None:
-    """Read the software's version from the built image."""
+    """Read the software's version from the built image, and check its architecture."""
     entry = json.loads(os.environ["IMAGE_JSON"])
+    platform = _run("docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", args.image).strip()
+    if platform != entry["platform"]:
+        raise Refused(f"the image is {platform}, not {entry['platform']}")
     version = entry["version"]
     if "version-command" in entry:
         command = entry["version-command"] + " 2>&1"
@@ -386,6 +434,48 @@ def cmd_same_layers(args: argparse.Namespace) -> None:
     tested = json.loads(_run("docker", "image", "inspect", args.tested))[0]["RootFS"]["Layers"]
     if config_of(args.pushed)["rootfs"]["diff_ids"] != tested:
         raise Refused(f"{args.pushed} does not have the layers of the image that was scanned and tested")
+
+
+def cmd_record(args: argparse.Namespace) -> None:
+    """Note what this platform's build pushed, for `assemble`."""
+    platform = json.loads(os.environ["IMAGE_JSON"])["platform"]
+    folder = Path(args.folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    built = {"platform": platform, "version": args.version, "digest": args.digest}
+    (folder / f"{platform.replace('/', '-')}.json").write_text(json.dumps(built))
+
+
+def cmd_assemble(args: argparse.Namespace) -> None:
+    """Join the platforms into one image, without a tag."""
+    entry = json.loads(os.environ["IMAGE_JSON"])
+    repository = entry["repository"]
+    if args.release and (earlier := earlier_attempt(entry)):
+        _output(version=earlier, digest="")
+        return
+    built = {b["platform"]: b for b in (json.loads(f.read_text()) for f in sorted(Path(args.folder).glob("*.json")))}
+    if missing := PLATFORMS.keys() - built.keys():
+        raise Refused(f"{entry['name']} {entry['version']}: {', '.join(sorted(missing))} did not pass, so nothing is published")
+    versions = {b["version"] for b in built.values()}
+    if len(versions) != 1:
+        raise Refused(f"the platforms contain different versions: {', '.join(sorted(versions))}")
+    sources = [f"{repository}@{built[p]['digest']}" for p in PLATFORMS]
+    joined = json.loads(_run("docker", "buildx", "imagetools", "create", "--dry-run", *sources))
+    digest = put_manifest(repository, joined)
+    if (published := platforms_of(f"{repository}@{digest}").keys()) != PLATFORMS.keys():
+        raise Refused(f"the joined image has {', '.join(sorted(published))}")
+    _output(version=versions.pop(), digest=digest)
+
+
+def cmd_evidence(args: argparse.Namespace) -> None:
+    """Save the SBOM and provenance of every platform, and list the platform digests they belong to."""
+    folder = Path(args.folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    platforms = platforms_of(args.reference)
+    for field, inner, name in (("SBOM", "SPDX", "sbom"), ("Provenance", "SLSA", "provenance")):
+        found = json.loads(_run("docker", "buildx", "imagetools", "inspect", args.reference, "--format", "{{json .%s}}" % field))
+        for platform in platforms:
+            (folder / f"{name}-{platform.replace('/', '-')}.json").write_text(json.dumps(found[platform][inner]))
+    _output(platforms="\n".join(f"{p.replace('/', '-')} {digest}" for p, digest in platforms.items()))
 
 
 def cmd_publish(args: argparse.Namespace) -> None:
@@ -419,7 +509,16 @@ def main(argv: list[str]) -> int:
     publish = commands.add_parser("publish", help=cmd_publish.__doc__)
     publish.add_argument("--version", default="")
     publish.add_argument("--digest", default="", help="empty: an earlier attempt wrote the immutable tag")
-    for command in (prepare, publish):
+    record = commands.add_parser("record", help=cmd_record.__doc__)
+    record.add_argument("folder")
+    record.add_argument("--version", required=True)
+    record.add_argument("--digest", required=True)
+    assemble = commands.add_parser("assemble", help=cmd_assemble.__doc__)
+    assemble.add_argument("folder", help="what `record` wrote for every platform")
+    evidence = commands.add_parser("evidence", help=cmd_evidence.__doc__)
+    evidence.add_argument("reference")
+    evidence.add_argument("folder")
+    for command in (prepare, assemble, publish):
         command.add_argument("--release", action="store_true", help="a build of main")
     args = parser.parse_args(argv)
     try:

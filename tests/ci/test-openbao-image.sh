@@ -106,8 +106,11 @@ docker logs "${NAME}" 2>&1 | grep -q '"type":"request".*"path":"t/data/probe"' \
     && _pass "audit logs the write to stdout, value hashed (log_raw=false)" \
     || _fail "audit log: $(docker logs "${NAME}" 2>&1 | grep -c '"type":"request"') request lines"
 hs() { openssl s_client -connect "127.0.0.1:${port}" "$@" </dev/null 2>&1; }
-hs -tls1_3 | grep -q 'Protocol *: *TLSv1.3' && _pass "TLS 1.3 handshake accepted" \
-    || _fail "TLS 1.3: $(hs -tls1_3 | tail -3)"
+# "New, TLSv1.3, Cipher is TLS_..." is printed only for a completed handshake. A "Protocol" line is no
+# evidence: some OpenSSL versions print it on failure, others only once a session ticket has arrived.
+tls13="$(hs -tls1_3)"
+grep -q '^New, TLSv1\.3, Cipher is TLS_' <<<"${tls13}" && _pass "TLS 1.3 handshake accepted" \
+    || _fail "TLS 1.3: $(grep -E 'Cipher is|error|alert' <<<"${tls13}" | head -3)"
 # The server's own refusal: s_client prints "Protocol: TLSv1.2" even when the handshake fails.
 hs -tls1_2 | grep -q 'alert protocol version' && _pass "TLS 1.2 handshake refused (tls_min_version = tls13)" \
     || _fail "TLS 1.2 not refused: $(hs -tls1_2 | grep -E 'Cipher is|error' | head -3)"

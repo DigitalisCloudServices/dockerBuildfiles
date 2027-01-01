@@ -31,6 +31,7 @@ jobs:
     outputs:
       any: ${{ steps.choose.outputs.any }}
       matrix: ${{ steps.choose.outputs.matrix }}
+      builds: ${{ steps.choose.outputs.builds }}
       namespace: ${{ steps.choose.outputs.namespace }}
     steps:
       - name: Checkout repository
@@ -68,10 +69,10 @@ jobs:
       contents: read
     uses: ./.github/workflows/tests.yml
 
-  publish:
-    name: ${{ matrix.name }} ${{ matrix.version }}
+  build:
+    name: ${{ matrix.name }} ${{ matrix.version }} (${{ matrix.platform }})
     needs: [plan, tests]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     # Holds DOCKERHUB_TOKEN and gives it only to runs on main and dev
     environment: docker-hub
@@ -81,7 +82,7 @@ jobs:
       security-events: write
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.builds) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -98,7 +99,7 @@ jobs:
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
 
-      - name: Build, scan, test, sign and publish
+      - name: Build, scan, test and push without a tag
         id: image
         uses: ./.github/actions/publish-image
         with:
@@ -106,20 +107,119 @@ jobs:
           push: 'true'
           release: ${{ github.ref == 'refs/heads/main' }}
 
-      # Anyone can download a public repository's artifacts. The SBOM and provenance are public on the
-      # image anyway; the scan report goes to code scanning only, which needs write access to read.
-      - name: Keep SBOM and provenance
-        if: steps.image.outputs.evidence != ''
+      # Kept under the same name when the job is run again, so the publish job finds the latest build.
+      - name: Hand over to the publish job
+        if: steps.image.outputs.built != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: evidence-${{ matrix.name }}-${{ matrix.version }}-${{ github.run_attempt }}
-          path: ${{ steps.image.outputs.evidence }}/*.json
-          retention-days: 90
+          name: built-${{ matrix.name }}-${{ matrix.version }}-${{ matrix.runner }}
+          path: ${{ steps.image.outputs.built }}/*.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
 
+      # Anyone can download a public repository's artifacts, so the scan report goes to code scanning
+      # only, which needs write access to read.
       - name: Send the scan report to code scanning
-        if: steps.image.outputs.evidence != ''
+        if: steps.image.outputs.built != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          sarif_file: ${{ steps.image.outputs.evidence }}/trivy.sarif
-          category: trivy-${{ matrix.name }}-${{ matrix.version }}
+          sarif_file: trivy.sarif
+          category: trivy-${{ matrix.name }}-${{ matrix.version }}-${{ matrix.platform }}
+
+  # Runs for every image even if some build failed: an image whose platforms all passed is published,
+  # and one with a missing platform fails here and keeps its current tags.
+  publish:
+    name: Publish ${{ matrix.name }} ${{ matrix.version }}
+    needs: [plan, tests, build]
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.tests.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: docker-hub
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      IMAGE_JSON: ${{ toJSON(matrix) }}
+      RELEASE: ${{ github.ref == 'refs/heads/main' && '--release' || '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ needs.plan.outputs.namespace }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+
+      - name: Fetch what the builds pushed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: built-${{ matrix.name }}-${{ matrix.version }}-*
+          merge-multiple: true
+          path: built
+
+      - name: Join the platforms, without a tag
+        id: assemble
+        run: python3 .github/actions/publish-image/images.py assemble built ${RELEASE:+"$RELEASE"}
+
+      - name: Collect SBOM and provenance
+        id: evidence
+        if: steps.assemble.outputs.digest != ''
+        env:
+          REF: ${{ matrix.repository }}@${{ steps.assemble.outputs.digest }}
+        run: python3 .github/actions/publish-image/images.py evidence "$REF" evidence
+
+      - name: Install cosign
+        if: steps.assemble.outputs.digest != ''
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # The signature is on the joined image, which is what a tag points at. An SBOM and a provenance
+      # describe one platform, so those attestations are on that platform's own digest.
+      - name: Sign and attest (keyless)
+        if: steps.assemble.outputs.digest != ''
+        env:
+          REPOSITORY: ${{ matrix.repository }}
+          DIGEST: ${{ steps.assemble.outputs.digest }}
+          PLATFORMS: ${{ steps.evidence.outputs.platforms }}
+        # Rekor (public transparency log) returns intermittent 500s; retry with backoff.
+        run: |
+          signed=false
+          for attempt in 1 2 3 4 5; do
+            cosign sign --yes "${REPOSITORY}@${DIGEST}" && { signed=true; break; }
+            echo "::warning::cosign sign attempt ${attempt} failed; retrying"
+            sleep $((attempt * 20))
+          done
+          [[ "$signed" == true ]] || exit 1
+          while read -r platform digest; do
+            cosign attest --yes --type spdxjson --predicate "evidence/sbom-${platform}.json" "${REPOSITORY}@${digest}" \
+              || echo "::warning::the ${platform} SBOM attestation failed; the image still carries its SBOM"
+            ptype=slsaprovenance
+            jq -e 'has("buildDefinition")' "evidence/provenance-${platform}.json" >/dev/null && ptype=slsaprovenance1
+            cosign attest --yes --type "$ptype" --predicate "evidence/provenance-${platform}.json" "${REPOSITORY}@${digest}" \
+              || echo "::warning::the ${platform} provenance attestation failed; the image still carries its provenance"
+          done <<< "$PLATFORMS"
+
+      - name: Write the tags
+        env:
+          VERSION: ${{ steps.assemble.outputs.version }}
+          DIGEST: ${{ steps.assemble.outputs.digest }}
+        run: >-
+          python3 .github/actions/publish-image/images.py publish
+          --version "$VERSION" --digest "$DIGEST" ${RELEASE:+"$RELEASE"}
+
+      - name: Keep SBOM and provenance
+        if: steps.assemble.outputs.digest != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidence-${{ matrix.name }}-${{ matrix.version }}-${{ github.run_attempt }}
+          path: evidence/*.json
+          retention-days: 90
