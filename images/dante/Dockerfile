@@ -1,6 +1,6 @@
 # Dante, a SOCKS5 proxy that reaches only the destinations in a mounted rules file.
 
-FROM alpine:3.24
+FROM alpine:3.25
 # Trivy gate (fixable CRITICAL/HIGH): OS packages to the distribution's fixed versions (2026-12-11).
 # hadolint ignore=DL3005,DL3018,DL3041
 RUN if command -v apk >/dev/null 2>&1; then apk upgrade --no-cache; \
