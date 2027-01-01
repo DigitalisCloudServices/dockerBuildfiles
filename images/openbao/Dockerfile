@@ -28,7 +28,7 @@ RUN git init -q . \
  && sha256sum /out/openbao-plugin-kms-gcp > /out/sha256
 
 # ── Fetch and verify ──────────────────────────────────────────────────────────
-FROM alpine:3.23 AS fetch
+FROM alpine:3.25 AS fetch
 ARG TARGETARCH
 ARG OPENBAO_VERSION=2.7.4
 ARG OPENBAO_GPG_FPR=66D15FDD87287219C8E15478D200CD702853E6D0
@@ -61,7 +61,7 @@ RUN set -eu; \
     test -s bao/bao
 
 # ── Runtime ───────────────────────────────────────────────────────────────────
-FROM alpine:3.23
+FROM alpine:3.25
 
 # envsubst renders the config templates; su-exec drops to the openbao user.
 RUN apk add --no-cache ca-certificates gettext su-exec \
