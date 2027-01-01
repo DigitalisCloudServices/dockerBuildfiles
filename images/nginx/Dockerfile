@@ -1,4 +1,4 @@
-FROM nginx:1.30-alpine3.24
+FROM nginx:1.31-alpine3.24
 # Trivy gate (fixable CRITICAL/HIGH): OS packages to the distribution's fixed versions (2026-12-11).
 # hadolint ignore=DL3005,DL3018,DL3041
 RUN if command -v apk >/dev/null 2>&1; then apk upgrade --no-cache; \
