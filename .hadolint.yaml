@@ -1,0 +1,11 @@
+ignore:
+  # Pinning apk versions is intentionally skipped — Alpine packages are kept
+  # unpinned so security patches are picked up automatically on rebuild.
+  - DL3018
+  # We rely on ARG-injected REGISTRY values for base image references; hadolint
+  # can't resolve these at lint time so suppress the "invalid reference" warning.
+  - DL3006
+
+trustedRegistries:
+  - ghcr.io
+  - docker.io

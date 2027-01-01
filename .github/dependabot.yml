@@ -1,0 +1,58 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/publish-image
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: docker
+    directories:
+      - /images/admin
+      - /images/apache
+      - /images/apisix
+      - /images/dante
+      - /images/dozzle
+      - /images/fastapi
+      - /images/kong
+      - /images/mailpit
+      - /images/mariadb-primary
+      - /images/mariadb-replica
+      - /images/nginx
+      - /images/nginx-spa
+      - /images/node
+      - /images/node-npm
+      - /images/openbao
+      - /images/otel-collector
+      - /images/php-fpm
+      - /images/phpmyadmin
+      - /images/postfix
+      - /images/proxysql
+      - /images/rclone-sync
+      - /images/redis
+      - /images/redis8
+      - /images/ssh-tunnel
+      - /images/sshd-storage
+      - /images/tinyproxy
+      - /images/wordpress-apache
+      - /images/wordpress-fpm
+      - /images/wordpress-wpcli
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+    open-pull-requests-limit: 15
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: pip
+    directory: /images/fastapi
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"

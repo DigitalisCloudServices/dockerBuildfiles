@@ -1,0 +1,61 @@
+# sshd-storage configuration
+#
+# SFTP-only daemon for geo-replication file access.
+# The remote site connects via the reverse SSH tunnel to read app_storage.
+#
+# Security hardening:
+#   - Only the sftp-data system user is permitted
+#   - ForceCommand internal-sftp prevents shell access
+#   - Read-only SFTP (ChrootDirectory + bind-mounted :ro volume enforces this at the Docker layer)
+#   - All interactive shell protocols disabled
+#   - Authentication by public key only; passwords disabled
+
+Port 22
+ListenAddress 0.0.0.0
+
+# Host keys are generated at image build time (ssh-keygen -A in Dockerfile)
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKeyAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256
+Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+
+# Only the dedicated SFTP user may connect
+AllowUsers sftp-data
+PermitRootLogin no
+MaxAuthTries 3
+
+# Public key only — passwords and other methods disabled
+AuthorizedKeysFile /etc/ssh/authorized_keys/sftp-data
+PubkeyAuthentication yes
+PasswordAuthentication no
+ChallengeResponseAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+
+# Lock down to SFTP only — no shell, no port-forwarding, no agent forwarding
+Subsystem sftp internal-sftp -R -l VERBOSE
+ForceCommand internal-sftp -R -l VERBOSE
+PermitTTY no
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+DisableForwarding yes
+
+# Connection hygiene
+ClientAliveInterval 30
+ClientAliveCountMax 3
+MaxStartups 5:50:10
+LoginGraceTime 30
+
+# Logging
+SyslogFacility AUTH
+LogLevel VERBOSE
+
+# Restrict to the sftp group for belt-and-braces
+Match Group sftp
+    ChrootDirectory /data
+    ForceCommand internal-sftp -R -l VERBOSE

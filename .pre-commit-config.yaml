@@ -1,0 +1,48 @@
+repos:
+  - repo: local
+    hooks:
+      - id: hadolint
+        name: hadolint
+        language: system
+        entry: hadolint
+        args:
+          - --failure-threshold=warning
+          - --ignore=DL3008   # apt-get unpinned — intentional (security patch pickup)
+          - --ignore=DL3018   # apk unpinned    — intentional (security patch pickup)
+          - --ignore=DL3007   # FROM :latest    — ARG-injected registry refs
+          - --ignore=DL3002   # last USER root  — intentional for some services
+          - --ignore=DL3003   # use WORKDIR     — not required by our patterns
+        types_or: [dockerfile]
+
+      - id: shellcheck
+        name: shellcheck
+        language: system
+        entry: shellcheck
+        args:
+          - --severity=warning
+          - --exclude=SC2155   # declare+assign separate — pervasive existing pattern
+          - --exclude=SC1090   # non-constant source    — intentional in entrypoints
+        types: [shell]
+
+      - id: yamllint
+        name: yamllint
+        language: system
+        entry: yamllint
+        args: [-c, .yamllint.yaml]
+        types: [yaml]
+
+      - id: gitleaks-staged
+        name: gitleaks (staged)
+        language: system
+        entry: gitleaks
+        args: [protect, --staged, --config=.gitleaks.toml]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: gitleaks-push
+        name: gitleaks (pre-push)
+        language: system
+        entry: gitleaks
+        args: [protect, --config=.gitleaks.toml]
+        pass_filenames: false
+        stages: [pre-push]

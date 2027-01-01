@@ -1,0 +1,39 @@
+name: Tests
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  tests:
+    name: Unit tests (tests/ci, bats)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Version and tag rules
+        run: python3 -m unittest discover -s tests/ci -p 'test_*.py'
+
+      - name: bats
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends bats
+          git ls-files -z -- '*.bats' | xargs -0 bats
+
+      - name: Host-run tests/ci
+        run: |
+          rc=0
+          for t in tests/ci/test-*.sh; do
+            # Tests listed in images.json need the built image; the publish action runs those.
+            jq -e --arg t "$t" 'any(.images[].tests[]?; . == $t)' images.json >/dev/null && continue
+            echo "::group::$t"
+            bash "$t" || { rc=1; echo "::error::$t failed"; }
+            echo "::endgroup::"
+          done
+          exit "$rc"

@@ -1,0 +1,153 @@
+name: PR checks
+
+# Runs code from forks. Keep it on pull_request (never pull_request_target) with a read-only token
+# and no secrets; tests/ci/test-workflow-public-safety.sh checks this.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  HADOLINT_IMAGE: hadolint/hadolint:v2.14.0@sha256:27086352fd5e1907ea2b934eb1023f217c5ae087992eb59fde121dce9c9ff21e
+  SHELLCHECK_IMAGE: koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  YAMLLINT_VERSION: 1.38.0
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  lint:
+    name: Lint (hadolint, shellcheck, yamllint, actionlint, gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Collect changed files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${BASE_SHA}" ]]; then
+            git diff --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" > "$RUNNER_TEMP/changed.txt"
+          else
+            git ls-files > "$RUNNER_TEMP/changed.txt"
+          fi
+          : > "$RUNNER_TEMP/dockerfiles.txt"
+          : > "$RUNNER_TEMP/shell.txt"
+          : > "$RUNNER_TEMP/yaml.txt"
+          while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            case "$f" in
+              *Dockerfile) echo "$f" >> "$RUNNER_TEMP/dockerfiles.txt" ;;
+              *.sh|*.bash) echo "$f" >> "$RUNNER_TEMP/shell.txt" ;;
+              *.yml|*.yaml) echo "$f" >> "$RUNNER_TEMP/yaml.txt" ;;
+              *.*) ;;
+              *) head -n1 "$f" | grep -qE '^#!.*(/|env )(ba|da|k)?sh([[:space:]]|$)' && echo "$f" >> "$RUNNER_TEMP/shell.txt" ;;
+            esac
+          done < "$RUNNER_TEMP/changed.txt"
+          wc -l "$RUNNER_TEMP"/dockerfiles.txt "$RUNNER_TEMP"/shell.txt "$RUNNER_TEMP"/yaml.txt
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "${ACTIONLINT_IMAGE}" -color
+
+      - name: hadolint (changed Dockerfiles)
+        run: |
+          mapfile -t files < "$RUNNER_TEMP/dockerfiles.txt"
+          (( ${#files[@]} )) || { echo "No Dockerfiles changed."; exit 0; }
+          docker run --rm -v "$PWD:/repo:ro" -w /repo "${HADOLINT_IMAGE}" hadolint \
+            --failure-threshold=warning \
+            --ignore=DL3008 --ignore=DL3018 --ignore=DL3007 --ignore=DL3002 --ignore=DL3003 \
+            "${files[@]}"
+
+      - name: shellcheck (changed shell scripts)
+        run: |
+          mapfile -t files < "$RUNNER_TEMP/shell.txt"
+          (( ${#files[@]} )) || { echo "No shell scripts changed."; exit 0; }
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt "${SHELLCHECK_IMAGE}" \
+            --severity=warning --exclude=SC2155 --exclude=SC1090 "${files[@]}"
+
+      - name: yamllint (changed YAML)
+        run: |
+          mapfile -t files < "$RUNNER_TEMP/yaml.txt"
+          (( ${#files[@]} )) || { echo "No YAML changed."; exit 0; }
+          pipx run "yamllint==${YAMLLINT_VERSION}" -c .yamllint.yaml "${files[@]}"
+
+      - name: gitleaks (PR commits)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          if [[ -n "${BASE_SHA}" ]]; then
+            "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose --log-opts="${BASE_SHA}..HEAD" .
+          else
+            "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose .
+          fi
+
+  tests:
+    name: Tests
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+
+  plan:
+    name: Choose images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      any: ${{ steps.choose.outputs.any }}
+      matrix: ${{ steps.choose.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Choose images
+        id: choose
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # A run started by hand has no base and builds every image.
+        run: >-
+          python3 .github/actions/publish-image/images.py matrix
+          --since "$BASE_SHA" --rebuild-all-on .github/actions/
+
+  build:
+    name: Build and scan ${{ matrix.name }} ${{ matrix.version }}
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build, scan and test
+        uses: ./.github/actions/publish-image
+        with:
+          image: ${{ toJSON(matrix) }}

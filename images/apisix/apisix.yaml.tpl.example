@@ -1,0 +1,43 @@
+consumers:
+  - username: app
+    plugins:
+      basic-auth:
+        username: app
+        password: "$env://APISIX_BASIC_AUTH_PASSWORD"
+
+routes:
+  - id: api
+    uri: /api/*
+    plugins:
+      basic-auth:
+        hide_credentials: true
+      limit-req:
+        rate: 20
+        burst: 40
+        key_type: var
+        key: remote_addr
+    upstream:
+      type: roundrobin
+      scheme: https
+      nodes:
+        "api:8000": 1
+      tls:
+        verify: true
+        client_cert: "${APISIX_CLIENT_CERT_PEM}"
+        client_key: "${APISIX_CLIENT_KEY_PEM}"
+
+  - id: health
+    uri: /healthz
+    upstream:
+      type: roundrobin
+      nodes:
+        "api:8000": 1
+
+global_rules:
+  - ${APISIX_WAF_GLOBAL_RULE}
+  - id: request-id
+    plugins:
+      request-id:
+        include_in_response: true
+
+#END

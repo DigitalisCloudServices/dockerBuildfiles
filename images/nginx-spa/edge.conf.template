@@ -1,0 +1,65 @@
+geo $edge_from_proxy {
+    default        0;
+    127.0.0.0/8    1;
+    10.0.0.0/8     1;
+    172.16.0.0/12  1;
+    192.168.0.0/16 1;
+}
+
+map "$edge_from_proxy:$http_x_real_ip" $edge_client {
+    "~^1:(?<edge_real_ip>[0-9A-Fa-f.:]+)$" $edge_real_ip;
+    default                                 $remote_addr;
+}
+
+map $uri $edge_login_client {
+    "~*/(wp-login|xmlrpc)\.php(/|$)" $edge_client;
+    default                      "";
+}
+
+limit_req_zone $edge_client       zone=edge_general:20m rate=${NGINX_LIMIT_GENERAL_RATE};
+limit_req_zone $edge_login_client zone=edge_login:10m   rate=${NGINX_LIMIT_LOGIN_RATE};
+limit_req zone=edge_general burst=${NGINX_LIMIT_GENERAL_BURST} nodelay;
+limit_req zone=edge_login burst=${NGINX_LIMIT_LOGIN_BURST} nodelay;
+
+map $https $edge_hsts {
+    on      "${NGINX_HSTS}";
+    default "";
+}
+
+map $upstream_http_content_security_policy $edge_csp {
+    ""      "${NGINX_CSP}";
+    default "";
+}
+
+map $upstream_http_content_security_policy_report_only $edge_csp_report_only {
+    ""      "${NGINX_CSP_REPORT_ONLY}";
+    default "";
+}
+
+map $upstream_http_x_frame_options $edge_frame_options {
+    ""      "${NGINX_FRAME_OPTIONS}";
+    default "";
+}
+
+map $upstream_http_x_content_type_options $edge_content_type_options {
+    ""      "nosniff";
+    default "";
+}
+
+map $upstream_http_referrer_policy $edge_referrer_policy {
+    ""      "${NGINX_REFERRER_POLICY}";
+    default "";
+}
+
+map $upstream_http_permissions_policy $edge_permissions_policy {
+    ""      "${NGINX_PERMISSIONS_POLICY}";
+    default "";
+}
+
+add_header Strict-Transport-Security           $edge_hsts                 always;
+add_header Content-Security-Policy             $edge_csp                  always;
+add_header Content-Security-Policy-Report-Only $edge_csp_report_only      always;
+add_header X-Frame-Options                     $edge_frame_options        always;
+add_header X-Content-Type-Options              $edge_content_type_options always;
+add_header Referrer-Policy                     $edge_referrer_policy      always;
+add_header Permissions-Policy                  $edge_permissions_policy   always;

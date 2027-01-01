@@ -1,0 +1,23 @@
+extends: default
+
+rules:
+  document-start: disable
+  line-length:
+    max: 150
+    level: warning
+  truthy:
+    # GitHub Actions uses 'on' as a key; allow common truthy string values.
+    allowed-values: ['true', 'false']
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  braces:
+    min-spaces-inside: 0
+    max-spaces-inside: 1
+  brackets:
+    min-spaces-inside: 0
+    max-spaces-inside: 1
+  indentation:
+    spaces: 2
+    indent-sequences: true
+    check-multi-line-strings: false

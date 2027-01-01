@@ -1,0 +1,13 @@
+[mariadb]
+plugin_load_add                  = file_key_management
+file_key_management_filename     = /etc/mysql/encryption/keyfile
+innodb_encrypt_tables            = ON
+innodb_encrypt_log               = ON
+innodb_encryption_threads        = 4
+# No innodb_encryption_rotate_key_age. file_key_management cannot version keys, so
+# the setting rotated nothing and only made the background threads rescan tablespaces (MDP-01).
+innodb_encrypt_temporary_tables  = ON
+encrypt_binlog                   = ON
+encrypt_tmp_disk_tables          = ON
+encrypt_tmp_files                = ON
+aria_encrypt_tables              = ON

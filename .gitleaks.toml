@@ -1,0 +1,25 @@
+title = "dockerBuildfiles gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+  description = "Example files and templates intentionally contain placeholder credentials"
+
+  paths = [
+    '''\.env\.(dev|staging|prod)\.example$''',
+    '''vault/vault\.hcl\.tpl$''',
+    '''\.example$''',
+  ]
+
+  stopwords = [
+    "dev_root_password",
+    "dev_db_password",
+    "dev_redis_password",
+    "dev_admin_password",
+    "example",
+    "placeholder",
+    "your_",
+    "change_me",
+    "CHANGE_ME",
+  ]

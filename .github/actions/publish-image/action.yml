@@ -1,0 +1,184 @@
+name: Build, scan, test, sign and publish an image
+description: >-
+  Builds one images.json entry, scans and tests it, and only then pushes, signs and tags it.
+  Without push it stops after the tests. Log in to the registry before calling it with push.
+
+inputs:
+  image:
+    description: The images.json entry, as JSON (toJSON(matrix))
+    required: true
+  push:
+    description: 'true: push, sign and tag'
+    default: 'false'
+  release:
+    description: 'true: a build of main (release tags); otherwise only a dev tag'
+    default: 'false'
+outputs:
+  evidence:
+    description: Directory with the scan report, SBOM and provenance; empty when nothing was built for release
+    value: ${{ steps.evidence.outputs.directory }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the base image and look for an earlier attempt's work
+      id: prepare
+      shell: bash
+      env:
+        IMAGE_JSON: ${{ inputs.image }}
+        RELEASE: ${{ inputs.release }}
+        PUSH: ${{ inputs.push }}
+      run: |
+        release=()
+        [[ "$PUSH" == true && "$RELEASE" == true ]] && release=(--release)
+        python3 "$GITHUB_ACTION_PATH/images.py" prepare "${release[@]}"
+
+    - name: Set up Docker Buildx
+      if: steps.prepare.outputs.published-version == ''
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+    - name: Build
+      if: steps.prepare.outputs.published-version == ''
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: ${{ fromJSON(inputs.image).context }}
+        file: ${{ fromJSON(inputs.image).dockerfile }}
+        build-args: ${{ steps.prepare.outputs.build-args }}
+        build-contexts: ${{ steps.prepare.outputs.build-contexts }}
+        load: true
+        sbom: false
+        provenance: false
+        tags: candidate/${{ fromJSON(inputs.image).name }}:${{ fromJSON(inputs.image).version }}
+        # A cached layer replays an old "upgrade OS packages" step, so fixes never reach the image.
+        pull: true
+        no-cache: true
+
+    - name: Read the version from the image
+      id: version
+      if: steps.prepare.outputs.published-version == ''
+      shell: bash
+      env:
+        IMAGE_JSON: ${{ inputs.image }}
+        CANDIDATE: candidate/${{ fromJSON(inputs.image).name }}:${{ fromJSON(inputs.image).version }}
+      run: python3 "$GITHUB_ACTION_PATH/images.py" version "$CANDIDATE"
+
+    - name: Trivy gate (fixable CRITICAL/HIGH)
+      if: steps.prepare.outputs.published-version == ''
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: candidate/${{ fromJSON(inputs.image).name }}:${{ fromJSON(inputs.image).version }}
+        format: table
+        exit-code: '1'
+        ignore-unfixed: true
+        vuln-type: os,library
+        severity: CRITICAL,HIGH
+        trivyignores: .trivyignore
+
+    - name: Image tests
+      if: steps.prepare.outputs.published-version == '' && fromJSON(inputs.image).tests[0] != null
+      shell: bash
+      env:
+        IMAGE: candidate/${{ fromJSON(inputs.image).name }}:${{ fromJSON(inputs.image).version }}
+        TESTS: ${{ join(fromJSON(inputs.image).tests, ' ') }}
+      run: |
+        read -ra tests <<< "$TESTS"
+        for test in "${tests[@]}"; do bash "./$test"; done
+
+    # Same layers from the builder's cache, now with labels, SBOM and provenance. Pushed without a
+    # tag: nothing can pull it by name until it is signed. The licenses label describes the software
+    # inside, which keeps its own licences (see the SBOM), so it does not name this repository's.
+    - name: Push
+      id: push
+      if: inputs.push == 'true' && steps.prepare.outputs.published-version == ''
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      with:
+        context: ${{ fromJSON(inputs.image).context }}
+        file: ${{ fromJSON(inputs.image).dockerfile }}
+        build-args: ${{ steps.prepare.outputs.build-args }}
+        build-contexts: ${{ steps.prepare.outputs.build-contexts }}
+        outputs: type=image,name=${{ fromJSON(inputs.image).repository }},push-by-digest=true,name-canonical=true,push=true
+        sbom: true
+        provenance: mode=max
+        labels: |
+          org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.created=${{ steps.prepare.outputs.created }}
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          org.opencontainers.image.base.name=${{ steps.prepare.outputs.base-name }}
+          org.opencontainers.image.base.digest=${{ steps.prepare.outputs.base-digest }}
+          org.opencontainers.image.licenses=NOASSERTION
+
+    - name: Check that the pushed image is the tested one
+      if: steps.push.outputs.digest != ''
+      shell: bash
+      env:
+        CANDIDATE: candidate/${{ fromJSON(inputs.image).name }}:${{ fromJSON(inputs.image).version }}
+        REF: ${{ fromJSON(inputs.image).repository }}@${{ steps.push.outputs.digest }}
+      run: python3 "$GITHUB_ACTION_PATH/images.py" same-layers "$CANDIDATE" "$REF"
+
+    - name: Trivy evidence report (all severities, unfixed included)
+      if: steps.push.outputs.digest != ''
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: candidate/${{ fromJSON(inputs.image).name }}:${{ fromJSON(inputs.image).version }}
+        format: sarif
+        output: trivy.sarif
+        exit-code: '0'
+        ignore-unfixed: false
+        vuln-type: os,library
+        severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+
+    - name: Collect scan report, SBOM and provenance
+      id: evidence
+      if: steps.push.outputs.digest != ''
+      shell: bash
+      env:
+        REF: ${{ fromJSON(inputs.image).repository }}@${{ steps.push.outputs.digest }}
+      run: |
+        set -euo pipefail
+        mkdir -p evidence
+        mv trivy.sarif evidence/
+        docker buildx imagetools inspect "$REF" --format '{{json .SBOM}}' \
+          | jq 'if has("SPDX") then .SPDX else (to_entries[0].value.SPDX) end' > evidence/sbom.spdx.json
+        docker buildx imagetools inspect "$REF" --format '{{json .Provenance}}' \
+          | jq 'if has("SLSA") then .SLSA else (to_entries[0].value.SLSA) end' > evidence/provenance.json
+        echo "directory=evidence" >> "$GITHUB_OUTPUT"
+
+    - name: Install cosign
+      if: steps.push.outputs.digest != ''
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    - name: Sign and attest (keyless)
+      if: steps.push.outputs.digest != ''
+      shell: bash
+      env:
+        REF: ${{ fromJSON(inputs.image).repository }}@${{ steps.push.outputs.digest }}
+      # Rekor (public transparency log) returns intermittent 500s; retry with backoff.
+      run: |
+        signed=false
+        for attempt in 1 2 3 4 5; do
+          cosign sign --yes "$REF" && { signed=true; break; }
+          echo "::warning::cosign sign attempt ${attempt} failed; retrying"
+          sleep $((attempt * 20))
+        done
+        [[ "$signed" == true ]] || exit 1
+        cosign attest --yes --type spdxjson --predicate evidence/sbom.spdx.json "$REF" \
+          || echo "::warning::the SBOM attestation failed; the image still carries its SBOM"
+        ptype=slsaprovenance
+        jq -e 'has("buildDefinition")' evidence/provenance.json >/dev/null && ptype=slsaprovenance1
+        cosign attest --yes --type "$ptype" --predicate evidence/provenance.json "$REF" \
+          || echo "::warning::the provenance attestation failed; the image still carries its provenance"
+
+    - name: Write the tags
+      if: inputs.push == 'true'
+      shell: bash
+      env:
+        IMAGE_JSON: ${{ inputs.image }}
+        RELEASE: ${{ inputs.release }}
+        DIGEST: ${{ steps.push.outputs.digest }}
+        VERSION: ${{ steps.prepare.outputs.published-version || steps.version.outputs.version }}
+      run: |
+        release=()
+        [[ "$RELEASE" == true ]] && release=(--release)
+        python3 "$GITHUB_ACTION_PATH/images.py" publish \
+          --version "$VERSION" --digest "$DIGEST" "${release[@]}"

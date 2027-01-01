@@ -1,0 +1,138 @@
+[mariadb]
+# CIS 1.1: Data directory ownership is managed by the official mariadb:11.8
+# entrypoint, which initialises /var/lib/mysql as mysql:mysql during first boot.
+# No manual chown is required; the image guarantees correct permissions.
+
+# ── Server identity ────────────────────────────────────────────────────────────
+server_id = 1
+# CIS 3.2: bind-address is intentionally 0.0.0.0 — this container has no host
+# port binding and is only reachable on the internal net_db_cluster and
+# net_db_admin Docker networks.  Accepted medium risk; see gap analysis §4.5.2.
+bind-address = 0.0.0.0
+
+# ── Binary log / GTID replication ─────────────────────────────────────────────
+log_bin = mariadb-bin
+binlog_format = ROW
+binlog_row_image = FULL
+expire_logs_days = ${MARIADB_EXPIRE_LOGS_DAYS}
+max_binlog_size = ${MARIADB_MAX_BINLOG_SIZE}
+gtid_strict_mode = ON
+log_slave_updates = ON
+
+# ── Encryption at rest ────────────────────────────────────────────────────────
+# db-encryption.cnf, installed by entrypoint.sh when MARIADB_ENCRYPTION resolves to on.
+
+# ── mTLS: transport encryption ────────────────────────────────────────────────
+# Certs are copied to /etc/mysql/ssl/ by entrypoint.sh at startup.
+# require_secure_transport rejects any plaintext connection, including from
+# monitoring probes — all clients must present a cert signed by the internal CA.
+ssl-ca   = /etc/mysql/ssl/ca.crt
+ssl-cert = /etc/mysql/ssl/server.crt
+ssl-key  = /etc/mysql/ssl/server.key
+
+require_secure_transport = ON
+# TLS 1.3 only. Every client (ProxySQL, replication, the admin and phpMyAdmin
+# clients) is on OpenSSL 3 or later.
+tls_version = TLSv1.3
+
+# ── Performance ────────────────────────────────────────────────────────────────
+innodb_buffer_pool_size = 256M
+
+# every table is InnoDB. Production over 11 h (2026-10-07) used 0 MyISAM key blocks
+# and 15 of 15,649 Aria page-cache blocks (internal temp tables only), against the
+# 128M + 128M defaults. Smaller caches leave that memory to the buffer pool and the host.
+key_buffer_size            = 8M
+aria_pagecache_buffer_size = 32M
+max_connections = ${MARIADB_MAX_CONNECTIONS}
+character_set_server = utf8mb4
+collation_server = utf8mb4_unicode_ci
+
+# ── performance_schema (curated instrument set) ─────────────────────────
+# Toggled by MARIADB_PERFORMANCE_SCHEMA at container startup (default OFF).
+# When ON, the curated instrument set below keeps memory ~10 MB — statement-
+# digest visibility (populates events_statements_summary_by_digest) plus stage
+# timing and per-table I/O waits — instead of the ~500 MB full instrument set.
+# When OFF, performance_schema itself is disabled and every directive below
+# is inert (MariaDB silently ignores them).
+performance_schema = ${MARIADB_PERFORMANCE_SCHEMA}
+performance-schema-instrument = '%=OFF'
+performance-schema-instrument = 'statement/%=ON'
+performance-schema-instrument = 'stage/%=ON'
+performance-schema-instrument = 'wait/io/table/%=ON'
+performance-schema-consumer-events-statements-current = ON
+performance-schema-consumer-events-statements-history = ON
+performance-schema-consumer-events-stages-current = ON
+performance-schema-consumer-statements-digest = ON
+
+# ── CIS 6.2: Error log — explicit destination ─────────────────────────────────
+# /dev/stderr is a character device; cap_drop: [ALL] prevents writing to it.
+# Log to a file in the data volume instead — captured by Docker json-file driver.
+log_error = /var/lib/mysql/mariadbd.err
+
+# ── CIS 6.3: General query log — explicitly disabled ─────────────────────────
+# OFF is the MariaDB default, but CIS L1 requires it to be explicit so that
+# enabling it accidentally in production is immediately visible as a config change.
+general_log = OFF
+
+local_infile     = 0
+secure_file_priv = /var/lib/mysql-files
+symbolic-links   = 0
+
+# ── CIS 6.4: Slow query log ───────────────────────────────────────────────────
+# Queries taking longer than long_query_time seconds are appended to
+# slow_query_log_file on the data volume (/var/lib/mysql/slow_queries.log). They are
+# not written to stderr or `docker logs`.
+# threshold comes from MARIADB_LONG_QUERY_TIME (default 0.5 s, validated by
+# shared/long-query-time.sh); log_slow_verbosity adds the plan and EXPLAIN to each entry.
+slow_query_log      = ON
+long_query_time     = ${MARIADB_LONG_QUERY_TIME}
+log_slow_verbosity  = query_plan,explain
+slow_query_log_file = /var/lib/mysql/slow_queries.log
+
+# ── CIS 2.1: Password complexity (simple_password_check plugin) ───────────────
+# Enforces a minimum bar when accounts are created or passwords changed.
+# All Vault-generated passwords (32+ random chars) satisfy these requirements.
+# letters_same_case and other_characters left at 0 to avoid rejecting
+# base64/hex-style Vault outputs.
+plugin_load_add                         = simple_password_check
+simple_password_check_minimal_length    = 16
+simple_password_check_digits            = 1
+simple_password_check_letters_same_case = 0
+simple_password_check_other_characters  = 0
+
+# ── CIS 5.1: Audit log (server_audit plugin) ─────────────────────────────────
+# Logs CONNECT/DISCONNECT events, auth failures, DDL and DCL (GRANT, CREATE/ALTER USER;
+# the plugin masks passwords) to the data volume.
+# TABLE and DML QUERY events are intentionally excluded to avoid logging
+# base64-encoded ciphertext on every row access (adds volume, no security value).
+# Rotate at 100 MiB, keeping 9 rotated files.
+plugin_load_add               = server_audit
+server_audit_logging          = ON
+server_audit_events           = CONNECT,QUERY_DDL,QUERY_DCL
+server_audit_output_type      = FILE
+server_audit_file_path        = /var/lib/mysql/server_audit.log
+server_audit_file_rotate_size = 104857600
+server_audit_file_rotations   = 9
+
+# ── Client configuration ──────────────────────────────────────────────────────
+# ssl = TRUE is intentionally absent: the server enforces SSL via
+# require_secure_transport = ON.  Forcing SSL on the client side also applies to
+# the official MariaDB Docker entrypoint's temporary server (started with
+# --skip-ssl), which causes every init/upgrade client connection to fail.
+# ssl-ca is set so that TLS is negotiated and the cert chain is available.
+# ssl-verify-server-cert = OFF: mariadbd-wrapper.sh injects our real CA-signed cert
+# into the temp server, but the ephemeral cert edge-case in MariaDB 11.8 remains a
+# risk.  Disabling hostname/cert verification for CLI tools running inside the
+# container has no security consequence — remote clients (ProxySQL, Python, PHP) read
+# their own TLS config and are completely unaffected by this [client] section.
+[client]
+default-character-set           = utf8mb4
+ssl-ca                          = /etc/mysql/ssl/ca.crt
+ssl-verify-server-cert          = OFF
+
+# ── Socket ────────────────────────────────────────────────────────────────────
+# One path on both bases: the Ubuntu default, which the operator tooling, the
+# healthcheck file in existing data dirs and this image's scripts use. UBI 10's own
+# default is /run/mariadb/mariadb.sock.
+[client-server]
+socket = /run/mysqld/mysqld.sock

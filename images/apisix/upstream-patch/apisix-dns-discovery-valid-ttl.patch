@@ -1,0 +1,11 @@
+diff --git a/apisix/discovery/dns/init.lua b/apisix/discovery/dns/init.lua
+--- a/apisix/discovery/dns/init.lua
++++ b/apisix/discovery/dns/init.lua
+@@ -74,6 +74,7 @@
+         resolvConf = resolv_conf,
+         nameservers = servers,
+         order = order,
++        validTtl = core.table.try_read_attr(local_conf, "apisix", "dns_resolver_valid"),
+     }
+ 
+     local client, err = core.dns_client.new(opts)

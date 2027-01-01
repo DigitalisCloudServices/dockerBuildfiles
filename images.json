@@ -1,0 +1,237 @@
+{
+  "registry": "docker.io/fregster",
+  "images": [
+    {
+      "name": "admin",
+      "version": "1.0.0",
+      "context": "images/admin",
+      "dockerfile": "images/admin/Dockerfile",
+      "tests": ["tests/ci/test-admin-image.sh"]
+    },
+    {
+      "name": "apache",
+      "version": "2.4",
+      "version-command": "httpd -v",
+      "context": "images/apache",
+      "dockerfile": "images/apache/Dockerfile"
+    },
+    {
+      "name": "apisix",
+      "version": "3.21",
+      "version-command": "grep -o 'VERSION = .*' /usr/local/apisix/apisix/core/version.lua",
+      "context": "images",
+      "dockerfile": "images/apisix/Dockerfile",
+      "tests": ["tests/ci/test-apisix-image.sh"]
+    },
+    {
+      "name": "dante",
+      "version": "1.4",
+      "version-command": "sockd -v",
+      "context": "images/dante",
+      "dockerfile": "images/dante/Dockerfile",
+      "tests": ["tests/ci/test-dante-image.sh"]
+    },
+    {
+      "name": "dozzle",
+      "version": "11.6",
+      "version-command": "/dozzle --version",
+      "context": "images",
+      "dockerfile": "images/dozzle/Dockerfile"
+    },
+    {
+      "name": "fastapi",
+      "version": "0",
+      "version-command": "python3 -c 'import fastapi; print(fastapi.__version__)'",
+      "context": "images",
+      "dockerfile": "images/fastapi/Dockerfile",
+      "tests": ["tests/ci/test-fastapi-image.sh"]
+    },
+    {
+      "name": "kong",
+      "version": "3.9",
+      "version-command": "kong version",
+      "context": "images",
+      "dockerfile": "images/kong/Dockerfile",
+      "tests": ["tests/ci/test-kong-image.sh"]
+    },
+    {
+      "name": "mailpit",
+      "version": "1.35",
+      "version-command": "/mailpit version --no-release-check",
+      "context": "images/mailpit",
+      "dockerfile": "images/mailpit/Dockerfile"
+    },
+    {
+      "name": "mariadb-primary",
+      "version": "12.3",
+      "version-command": "mariadbd --version",
+      "context": "images",
+      "dockerfile": "images/mariadb-primary/Dockerfile",
+      "build-args": {"MARIADB_VERSION": "12.3.4-ubi10"},
+      "tests": ["tests/ci/test-mariadb-tls-groups.sh"]
+    },
+    {
+      "name": "mariadb-primary",
+      "version": "11.8",
+      "version-command": "mariadbd --version",
+      "context": "images",
+      "dockerfile": "images/mariadb-primary/Dockerfile"
+    },
+    {
+      "name": "mariadb-replica",
+      "version": "12.3",
+      "version-command": "mariadbd --version",
+      "context": "images",
+      "dockerfile": "images/mariadb-replica/Dockerfile",
+      "build-args": {"MARIADB_VERSION": "12.3.4-ubi10"},
+      "tests": ["tests/ci/test-mariadb-tls-groups.sh"]
+    },
+    {
+      "name": "mariadb-replica",
+      "version": "11.8",
+      "version-command": "mariadbd --version",
+      "context": "images",
+      "dockerfile": "images/mariadb-replica/Dockerfile"
+    },
+    {
+      "name": "nginx",
+      "version": "1.30",
+      "version-command": "nginx -v",
+      "context": "images/nginx",
+      "dockerfile": "images/nginx/Dockerfile"
+    },
+    {
+      "name": "nginx-spa",
+      "version": "1.31",
+      "version-command": "nginx -v",
+      "context": "images/nginx-spa",
+      "dockerfile": "images/nginx-spa/Dockerfile",
+      "tests": ["tests/ci/test-nginx-spa-image.sh"]
+    },
+    {
+      "name": "node",
+      "version": "22",
+      "version-command": "node --version",
+      "context": "images/node",
+      "dockerfile": "images/node/Dockerfile"
+    },
+    {
+      "name": "node-npm",
+      "version": "22",
+      "version-command": "node --version",
+      "context": "images/node-npm",
+      "dockerfile": "images/node-npm/Dockerfile"
+    },
+    {
+      "name": "openbao",
+      "version": "2.7",
+      "version-command": "bao version",
+      "context": "images/openbao",
+      "dockerfile": "images/openbao/Dockerfile",
+      "tests": ["tests/ci/test-openbao-image.sh"]
+    },
+    {
+      "name": "otel-collector",
+      "version": "0.167",
+      "version-command": "/usr/local/bin/otelcol-contrib --version",
+      "context": "images",
+      "dockerfile": "images/otel-collector/Dockerfile",
+      "tests": ["tests/ci/test-otel-collector-image.sh"]
+    },
+    {
+      "name": "php-fpm",
+      "version": "8.5",
+      "version-command": "php --version",
+      "context": "images/php-fpm",
+      "dockerfile": "images/php-fpm/Dockerfile"
+    },
+    {
+      "name": "phpmyadmin",
+      "version": "5.2",
+      "version-command": "grep 'const VERSION' /var/www/html/libraries/classes/Version.php",
+      "context": "images/phpmyadmin",
+      "dockerfile": "images/phpmyadmin/Dockerfile",
+      "tests": ["tests/ci/test-phpmyadmin-image.sh"]
+    },
+    {
+      "name": "postfix",
+      "version": "3.11",
+      "version-command": "postconf -h mail_version",
+      "context": "images/postfix",
+      "dockerfile": "images/postfix/Dockerfile"
+    },
+    {
+      "name": "proxysql",
+      "version": "3.0",
+      "version-command": "proxysql --version | grep '^ProxySQL version'",
+      "context": "images/proxysql",
+      "dockerfile": "images/proxysql/Dockerfile",
+      "tests": ["tests/ci/test-proxysql-query-rules.sh"]
+    },
+    {
+      "name": "rclone-sync",
+      "version": "1.76",
+      "version-command": "rclone version",
+      "context": "images/rclone-sync",
+      "dockerfile": "images/rclone-sync/Dockerfile"
+    },
+    {
+      "name": "redis",
+      "version": "8.12",
+      "version-command": "redis-server --version",
+      "context": "images",
+      "dockerfile": "images/redis8/Dockerfile"
+    },
+    {
+      "name": "redis",
+      "version": "7.4",
+      "version-command": "redis-server --version",
+      "context": "images",
+      "dockerfile": "images/redis/Dockerfile"
+    },
+    {
+      "name": "ssh-tunnel",
+      "version": "10.3",
+      "version-command": "ssh -V",
+      "context": "images",
+      "dockerfile": "images/ssh-tunnel/Dockerfile"
+    },
+    {
+      "name": "sshd-storage",
+      "version": "10.3",
+      "version-command": "sshd -V",
+      "context": "images",
+      "dockerfile": "images/sshd-storage/Dockerfile"
+    },
+    {
+      "name": "tinyproxy",
+      "version": "1.11",
+      "version-command": "tinyproxy -v",
+      "context": "images/tinyproxy",
+      "dockerfile": "images/tinyproxy/Dockerfile"
+    },
+    {
+      "name": "wordpress-apache",
+      "version": "7",
+      "version-command": "grep '^.wp_version' /usr/src/wordpress/wp-includes/version.php",
+      "context": "images",
+      "dockerfile": "images/wordpress-apache/Dockerfile",
+      "tests": ["tests/ci/test-wordpress-image.sh"]
+    },
+    {
+      "name": "wordpress-fpm",
+      "version": "7",
+      "version-command": "grep '^.wp_version' /usr/src/wordpress/wp-includes/version.php",
+      "context": "images",
+      "dockerfile": "images/wordpress-fpm/Dockerfile",
+      "tests": ["tests/ci/test-wordpress-image.sh"]
+    },
+    {
+      "name": "wordpress-wpcli",
+      "version": "3.0",
+      "version-command": "wp cli version --allow-root",
+      "context": "images/wordpress-wpcli",
+      "dockerfile": "images/wordpress-wpcli/Dockerfile"
+    }
+  ]
+}

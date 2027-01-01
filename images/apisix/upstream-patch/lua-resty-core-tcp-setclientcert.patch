@@ -1,0 +1,34 @@
+--- a/lib/resty/core/socket/tcp.lua
++++ b/lib/resty/core/socket/tcp.lua
+@@ -20,6 +20,7 @@
+ local error = error
+ local assert = assert
+ local type = type
++local getmetatable = getmetatable
+ local pcall = pcall
+ local select = select
+ local co_yield = coroutine._yield
+@@ -81,6 +82,8 @@
+ 
+ 
+ local SOCKET_CTX_INDEX = 1
++-- tcpsock:setclientcert() in resty.core.socket keeps the parsed certificate here
++local SOCKET_CLIENT_CERT_INDEX = 6
+ 
+ 
+ local errmsg = base.get_errmsg_ptr()
+@@ -276,6 +279,14 @@
+               "(including the object), but seen " .. (self and 5 + n or 0))
+     end
+ 
++    -- tlshandshake() only reads the client certificate from its options, so a
++    -- certificate set with setclientcert() goes through the resty.core.socket
++    -- handshake, which presents it
++    if self[SOCKET_CLIENT_CERT_INDEX] then
++        return getmetatable(self).__index.sslhandshake(self, reused_session,
++                   server_name, ssl_verify, send_status_req)
++    end
++
+     cached_options.reused_session = reused_session
+     cached_options.server_name = server_name
+     cached_options.verify = ssl_verify

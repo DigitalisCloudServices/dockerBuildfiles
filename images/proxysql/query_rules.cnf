@@ -1,0 +1,23 @@
+# ProxySQL query routing rules (image default). Pulled into proxysql.cnf with @include.
+# A file bind-mounted over /etc/proxysql/conf.d/query_rules.cnf replaces this whole list.
+# Evaluated in ascending rule_id order; the first matching rule with apply=1 wins.
+# Rule 1 is dot-all and caseless because SQLAlchemy emits multi-line SELECTs.
+mysql_query_rules=
+(
+    {
+        rule_id=1
+        active=1
+        match_pattern="(?is)^SELECT\\b.*\\b(FOR\\s+(UPDATE|SHARE)|LOCK\\s+IN\\s+SHARE\\s+MODE)\\b"
+        destination_hostgroup=10
+        apply=1
+        comment="locking reads to primary (image default v2)"
+    },
+    {
+        rule_id=2
+        active=1
+        match_pattern="^SELECT "
+        destination_hostgroup=20
+        apply=1
+        comment="read-only SELECTs to replica (image default v2)"
+    }
+)

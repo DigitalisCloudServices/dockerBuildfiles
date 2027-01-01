@@ -1,0 +1,341 @@
+diff --git a/apisix/healthcheck_manager.lua b/apisix/healthcheck_manager.lua
+index f4d71888d957..67ca6c8dac4e 100644
+--- a/apisix/healthcheck_manager.lua
++++ b/apisix/healthcheck_manager.lua
+@@ -83,6 +83,51 @@ local function compute_targets(up_conf)
+ end
+ 
+ 
++-- The client certificate the proxy presents to this upstream (`tls.client_cert` and
++-- `tls.client_key`, or the `client` ssl object named by `tls.client_cert_id`), parsed the
++-- same way as on the proxy path (see `resolve_upstream_client_cert` in apisix/init.lua and
++-- `set_http_upstream_tls` in apisix/upstream.lua). Without it an active https check
++-- cannot complete a handshake with an upstream that requires mutual TLS.
++-- Returns nil when the upstream has no client certificate, or nil and an error.
++local function fetch_client_cert(up_conf)
++    local tls = up_conf.tls
++    if not (tls and (tls.client_cert or tls.client_cert_id)) then
++        return nil
++    end
++
++    local cert, key = tls.client_cert, tls.client_key
++    if tls.client_cert_id then
++        local router_ssl = require("apisix.router").router_ssl
++        local upstream_ssl = router_ssl and router_ssl.get_by_id(tls.client_cert_id)
++        if not upstream_ssl or upstream_ssl.type ~= "client" then
++            return nil, "ssl id [" .. tostring(tls.client_cert_id)
++                        .. "] does not exist or its type is not 'client'"
++        end
++
++        local apisix_secret = require("apisix.secret")
++        if apisix_secret.has_secret_ref(upstream_ssl) then
++            upstream_ssl = apisix_secret.fetch_secrets(upstream_ssl, true) or upstream_ssl
++        end
++        cert, key = upstream_ssl.cert, upstream_ssl.key
++    end
++
++    local apisix_ssl = require("apisix.ssl")
++    local name = get_healthchecker_name(up_conf)
++    local parsed_cert, err = apisix_ssl.fetch_cert(name, cert)
++    if not parsed_cert then
++        return nil, "failed to parse client cert: " .. tostring(err)
++    end
++
++    local parsed_key
++    parsed_key, err = apisix_ssl.fetch_pkey(name, key)
++    if not parsed_key then
++        return nil, "failed to parse client key: " .. tostring(err)
++    end
++
++    return {cert = parsed_cert, key = parsed_key}
++end
++
++
+ local function create_checker(up_conf)
+     if not up_conf.checks then
+         return nil
+@@ -97,11 +142,23 @@ local function create_checker(up_conf)
+         healthcheck = require("resty.healthcheck")
+     end
+ 
++    local client_cert
++    if up_conf.checks.active and up_conf.checks.active.type == "https" then
++        local cert_err
++        client_cert, cert_err = fetch_client_cert(up_conf)
++        if cert_err then
++            core.log.error("failed to get the client certificate for the health check of ",
++                           "upstream ", up_conf.resource_key, ": ", cert_err)
++        end
++    end
++
+     local checker, err = healthcheck.new({
+         name = get_healthchecker_name(up_conf),
+         shm_name = healthcheck_shdict_name,
+         checks = up_conf.checks,
+         events_module = "resty.events",
++        ssl_cert = client_cert and client_cert.cert,
++        ssl_key = client_cert and client_cert.key,
+     })
+ 
+     if not checker then
+@@ -274,11 +331,14 @@ function _M.fetch_node_status(checker, ip, port, hostname)
+ end
+ 
+ 
+-local function add_working_pool(resource_path, resource_ver, checker, checks)
++local function add_working_pool(resource_path, resource_ver, checker, checks, tls)
+     working_pool[resource_path] = {
+         version = resource_ver,
+         checker = checker,
+         checks = checks,
++        -- the checker holds the client certificate taken from `tls`, so a `tls` change
++        -- needs a new checker even when `checks` is unchanged
++        tls = tls,
+     }
+ end
+ 
+@@ -375,9 +435,10 @@ local function timer_create_checker()
+                and not existing_checker.checker.dead
+                and upstream.checks
+                and core.table.deep_eq(existing_checker.checks, upstream.checks)
++               and core.table.deep_eq(existing_checker.tls, upstream.tls)
+                and sync_checker_targets(existing_checker.checker, upstream) then
+                 add_working_pool(resource_path, resource_ver, existing_checker.checker,
+-                                 upstream.checks)
++                                 upstream.checks, upstream.tls)
+                 core.log.info("reused checker with incremental targets: ",
+                               tostring(existing_checker.checker), " for resource: ",
+                               resource_path, " and version: ", resource_ver)
+@@ -418,7 +479,8 @@ local function timer_create_checker()
+             -- Keep successful targets live, but let the existing version-mismatch
+             -- path retry registration until all additions and removals succeed.
+             local reconciled_ver = targets_complete and resource_ver or nil
+-            add_working_pool(resource_path, reconciled_ver, checker, upstream.checks)
++            add_working_pool(resource_path, reconciled_ver, checker, upstream.checks,
++                             upstream.tls)
+             if existing_checker then
+                 existing_checker.checker.dead = true
+                 existing_checker.checker:stop()
+diff --git a/docs/en/latest/tutorials/health-check.md b/docs/en/latest/tutorials/health-check.md
+index 5762db1acbd6..6575ff2de4bf 100644
+--- a/docs/en/latest/tutorials/health-check.md
++++ b/docs/en/latest/tutorials/health-check.md
+@@ -85,6 +85,8 @@ Since unhealthy nodes cannot receive requests, nodes cannot be re-marked as heal
+ | upstream.checks.passive.unhealthy.timeouts      | Passive check (unhealthy node) | integer    | `0` to `254`         | 7                                                                                             | Passive checks (unhealthy node) determine the number of timeouts for unhealthy nodes.                                |
+ | upstream.checks.passive.unhealthy.http_failures | Passive check (unhealthy node) | integer    | `0` to `254`         | 5                                                                                                           | Passive check (unhealthy node) The number of times that the node is not healthy during HTTP or HTTPS type checking.  |
+ 
++An `https` active check presents the upstream's client certificate (`upstream.tls.client_cert` and `upstream.tls.client_key`, or the `client` SSL object named by `upstream.tls.client_cert_id`), so an upstream that requires mutual TLS can be checked actively.
++
+ ### Configuration example
+ 
+ You can enable health checks in routes via the Admin API:
+diff --git a/t/node/healthcheck-https-mtls.t b/t/node/healthcheck-https-mtls.t
+new file mode 100644
+index 000000000000..c2e82055b224
+--- /dev/null
++++ b/t/node/healthcheck-https-mtls.t
+@@ -0,0 +1,204 @@
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.
++# The ASF licenses this file to You under the Apache License, Version 2.0
++# (the "License"); you may not use this file except in compliance with
++# the License.  You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++use t::APISIX 'no_plan';
++
++repeat_each(1);
++log_level('info');
++no_root_location();
++no_shuffle();
++
++add_block_preprocessor(sub {
++    my ($block) = @_;
++
++    if (!$block->http_config) {
++        # /healthz answers 200 only to a caller that presented a client certificate
++        # signed by mtls_ca.crt, as an upstream with `ssl_verify_client on` would.
++        my $http_config = <<'_EOC_';
++server {
++    listen 8769 ssl;
++    ssl_certificate ../../certs/mtls_server.crt;
++    ssl_certificate_key ../../certs/mtls_server.key;
++    ssl_client_certificate ../../certs/mtls_ca.crt;
++    ssl_verify_client optional;
++
++    location /ping {
++        return 200 '8769';
++    }
++
++    location /healthz {
++        if ($ssl_client_verify != SUCCESS) {
++            return 500;
++        }
++        return 200 'ok';
++    }
++}
++_EOC_
++        $block->set_value("http_config", $http_config);
++    }
++
++    if (!$block->request) {
++        $block->set_value("request", "GET /t");
++    }
++
++    if (!$block->error_code) {
++        $block->set_value("error_code", 200);
++    }
++
++    if (!$block->timeout) {
++        $block->set_value("timeout", 10);
++    }
++
++    # put_route(tls) and status(wait), shared by the tests below.
++    if (!$block->extra_init_by_lua) {
++        my $extra_init_by_lua = <<'_EOC_';
++    local function put_route(tls)
++        local t = require("lib.test_admin")
++        local data = {
++            uri = "/ping",
++            upstream = {
++                scheme = "https",
++                nodes = {["127.0.0.1:8769"] = 1},
++                tls = tls,
++                checks = {
++                    active = {
++                        type = "https",
++                        http_path = "/healthz",
++                        https_verify_certificate = false,
++                        healthy = {interval = 1, successes = 1},
++                        unhealthy = {interval = 1, http_failures = 1},
++                    },
++                },
++            },
++        }
++        return t.test('/apisix/admin/routes/1', ngx.HTTP_PUT,
++                      require("apisix.core").json.encode(data))
++    end
++
++    -- send one request so the checker is created, wait, and read the node status
++    local function status(wait)
++        local http = require("resty.http")
++        local base = "http://127.0.0.1:" .. ngx.var.server_port
++        http.new():request_uri(base .. "/ping", {method = "GET", keepalive = false})
++        ngx.sleep(wait)
++        local res = http.new():request_uri(base .. "/v1/healthcheck/routes/1",
++                                           {method = "GET", keepalive = false})
++        return require("apisix.core").json.decode(res.body).nodes[1].status
++    end
++
++    package.loaded["t.healthcheck_mtls"] = {put_route = put_route, status = status}
++_EOC_
++        $block->set_value("extra_init_by_lua", $extra_init_by_lua);
++    }
++});
++
++run_tests;
++
++__DATA__
++
++=== TEST 1: no client certificate: the active https check fails against an mTLS upstream
++--- config
++    location /t {
++        content_by_lua_block {
++            local h = require("t.healthcheck_mtls")
++            local code, body = h.put_route(nil)
++            if code >= 300 then
++                ngx.status = code
++                ngx.say(body)
++                return
++            end
++            ngx.say(h.status(3))
++        }
++    }
++--- response_body
++unhealthy
++
++
++
++=== TEST 2: tls.client_cert and tls.client_key are presented by the active https check
++--- config
++    location /t {
++        content_by_lua_block {
++            local t = require("lib.test_admin")
++            local h = require("t.healthcheck_mtls")
++            local code, body = h.put_route({
++                client_cert = t.read_file("t/certs/mtls_client.crt"),
++                client_key = t.read_file("t/certs/mtls_client.key"),
++            })
++            if code >= 300 then
++                ngx.status = code
++                ngx.say(body)
++                return
++            end
++            ngx.say(h.status(3))
++        }
++    }
++--- response_body
++healthy
++
++
++
++=== TEST 3: the client ssl object named by tls.client_cert_id is presented
++--- config
++    location /t {
++        content_by_lua_block {
++            local t = require("lib.test_admin")
++            local h = require("t.healthcheck_mtls")
++            local code, body = t.test('/apisix/admin/ssls/1', ngx.HTTP_PUT,
++                require("apisix.core").json.encode({
++                    type = "client",
++                    cert = t.read_file("t/certs/mtls_client.crt"),
++                    key = t.read_file("t/certs/mtls_client.key"),
++                }))
++            if code < 300 then
++                code, body = h.put_route({client_cert_id = 1})
++            end
++            if code >= 300 then
++                ngx.status = code
++                ngx.say(body)
++                return
++            end
++            ngx.say(h.status(3))
++        }
++    }
++--- response_body
++healthy
++
++
++
++=== TEST 4: removing the client certificate (checks unchanged) rebuilds the checker
++--- config
++    location /t {
++        content_by_lua_block {
++            local t = require("lib.test_admin")
++            local h = require("t.healthcheck_mtls")
++            local code, body = h.put_route({
++                client_cert = t.read_file("t/certs/mtls_client.crt"),
++                client_key = t.read_file("t/certs/mtls_client.key"),
++            })
++            if code >= 300 then
++                ngx.status = code
++                ngx.say(body)
++                return
++            end
++            ngx.say(h.status(3))
++            h.put_route(nil)
++            ngx.say(h.status(4))
++        }
++    }
++--- response_body
++healthy
++unhealthy

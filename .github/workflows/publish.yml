@@ -1,0 +1,125 @@
+name: Publish images
+
+# main: release tags. dev: dev-<commit> tags. Images and versions are listed in images.json.
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'images/**'
+      - 'images.json'
+      - '.github/actions/publish-image/**'
+      - '.github/workflows/publish.yml'
+  # Rebuilds images whose base image moved or that have a fixable critical or high vulnerability
+  schedule:
+    - cron: '7 2 * * *'
+  workflow_dispatch:
+    inputs:
+      images:
+        description: Image names separated by spaces; empty builds every image
+        default: ''
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Choose images
+    if: github.repository == 'DigitalisCloudServices/dockerBuildfiles'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      any: ${{ steps.choose.outputs.any }}
+      matrix: ${{ steps.choose.outputs.matrix }}
+      namespace: ${{ steps.choose.outputs.namespace }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Trivy
+        if: github.event_name == 'schedule'
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+
+      - name: Choose images
+        id: choose
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          IMAGES: ${{ inputs.images }}
+        run: |
+          case "$EVENT" in
+            push) args=(--since "$BEFORE" --rebuild-all-on .github/actions/) ;;
+            schedule) args=(--stale) ;;
+            *) args=(--only "$IMAGES") ;;
+          esac
+          python3 .github/actions/publish-image/images.py matrix "${args[@]}"
+          jq -r '.registry | "namespace=" + split("/")[1]' images.json >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Tests
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+
+  publish:
+    name: ${{ matrix.name }} ${{ matrix.version }}
+    needs: [plan, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Holds DOCKERHUB_TOKEN and gives it only to runs on main and dev
+    environment: docker-hub
+    permissions:
+      contents: read
+      id-token: write
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # A Docker organisation can use an OIDC connection instead of a stored token: set the variable
+      # and delete the secret, because a token that is set takes precedence.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ needs.plan.outputs.namespace }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+
+      - name: Build, scan, test, sign and publish
+        id: image
+        uses: ./.github/actions/publish-image
+        with:
+          image: ${{ toJSON(matrix) }}
+          push: 'true'
+          release: ${{ github.ref == 'refs/heads/main' }}
+
+      # Anyone can download a public repository's artifacts. The SBOM and provenance are public on the
+      # image anyway; the scan report goes to code scanning only, which needs write access to read.
+      - name: Keep SBOM and provenance
+        if: steps.image.outputs.evidence != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidence-${{ matrix.name }}-${{ matrix.version }}-${{ github.run_attempt }}
+          path: ${{ steps.image.outputs.evidence }}/*.json
+          retention-days: 90
+
+      - name: Send the scan report to code scanning
+        if: steps.image.outputs.evidence != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ steps.image.outputs.evidence }}/trivy.sarif
+          category: trivy-${{ matrix.name }}-${{ matrix.version }}

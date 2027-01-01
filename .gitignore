@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+.yarn/cache
+.yarn/unplugged
+.yarn/build-state.yml
+.yarn/install-state.gz
+.pnp.*
+
+# Build outputs
+.next/
+dist/
+build/
+out/
+
+# Environment files (keep examples, ignore actuals)
+.env
+.env.dev
+.env.staging
+.env.prod
+.env.local
+.env.*.local
+
+# Secrets
+secrets/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+
+# Pre-commit cache
+.pre-commit-cache/
+

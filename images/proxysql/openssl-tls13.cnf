@@ -1,0 +1,17 @@
+# OpenSSL system defaults for the ProxySQL process (PQ plan 2.4).
+#
+# ProxySQL 3.0 has no variable for the lowest TLS version it accepts, on the client port (6033),
+# the admin port (6032) or towards MariaDB. OpenSSL applies this section to every context the
+# process makes, so every connection ProxySQL accepts or opens negotiates TLS 1.3 or is refused.
+# Every client (the api and workers, the admin container, the MariaDB backends) speaks TLS 1.3.
+# Group order is not set here: OpenSSL 3.5's default already puts X25519MLKEM768 first.
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_sect
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+MinProtocol = TLSv1.3
